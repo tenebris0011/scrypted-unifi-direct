@@ -1,13 +1,16 @@
 services:
   unifi-direct:
     build: .
+    image: unifi-direct:latest
     container_name: unifi-direct
     restart: unless-stopped
     # Host networking is simplest: cameras connect back to this host on
     # 7442 and 17550-17552, and clients reach RTSP on 7447 / the UI on 7880.
     network_mode: host
     volumes:
+      # config/config.json is read from here; state is kept in config/data/.
       - ./config:/config
-    environment:
-      # IP of this host as the cameras reach it (or set hostAddress in config.json)
-      UNIFI_DIRECT_HOST_ADDRESS: 192.168.1.100
+    # Settings belong in config/config.json. Environment variables override
+    # it, e.g. UNIFI_DIRECT_HOST_ADDRESS (the IP cameras reach this host at).
+    # environment:
+    #   UNIFI_DIRECT_HOST_ADDRESS: 192.168.1.100

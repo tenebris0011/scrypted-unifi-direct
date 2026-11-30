@@ -38,9 +38,17 @@ model-specific capabilities are auto-detected and the settings surface adapts.
 
 ```sh
 mkdir -p config && cp config.example.json config/config.json   # edit it
-docker compose up -d --build
+make build
 ```
 
+| Command | |
+|---|---|
+| `make build` | build the latest image, start the container, remove superseded builds |
+| `make rebuild` | stop the container, rebuild, start again |
+| `make clean` | remove the container, the image and old builds (keeps `config/`) |
+| `make logs` | follow the log |
+
+Use `make build COMPOSE="podman compose" DOCKER=podman` with Podman.
 `docker-compose.yml` uses host networking, which is the simplest way to let
 cameras connect back to the service. State (TLS identity, camera settings,
 zones) is kept in `config/data/`.
