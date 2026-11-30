@@ -49,6 +49,8 @@ export class CameraApiClient {
     private agent = new https.Agent({ keepAlive: true, maxSockets: 2, rejectUnauthorized: false });
     /** Test seam; production always uses wall clock. */
     private now = () => Date.now();
+    /** Test seam; cameras always serve their API on 443. */
+    private port = 443;
 
     private get loginCooldownMs() {
         return Math.min(LOGIN_COOLDOWN_MS * 2 ** Math.max(0, this.loginFailures - 1), LOGIN_COOLDOWN_MAX_MS);
@@ -96,9 +98,14 @@ export class CameraApiClient {
                 if (deadlineTimer) clearTimeout(deadlineTimer);
                 error ? reject(error) : resolve(value!);
             };
+            // Always send a Content-Length. Without it Node uses chunked transfer
+            // encoding, which older camera firmware (e.g. UVC G3 lighttpd) does
+            // not read: it sees an empty body and rejects the login with 401.
+            const body = options.body === undefined ? undefined
+                : Buffer.isBuffer(options.body) ? options.body : Buffer.from(options.body);
             const req = https.request({
                 host: this.host,
-                port: 443,
+                port: this.port,
                 method: options.method,
                 path: options.path,
                 agent: this.agent,
@@ -106,6 +113,7 @@ export class CameraApiClient {
                 rejectUnauthorized: false,
                 headers: {
                     ...(this.cookie ? { Cookie: this.cookie } : {}),
+                    ...(body ? { 'Content-Length': String(body.length) } : {}),
                     ...(options.headers || {}),
                 },
                 timeout: options.timeoutMs ?? 15000,
@@ -132,9 +140,7 @@ export class CameraApiClient {
             }, timeoutMs);
             req.on('timeout', () => req.destroy(new Error('request timeout')));
             req.on('error', e => finish(e));
-            if (options.body)
-                req.write(options.body);
-            req.end();
+            req.end(body);
         });
     }
 

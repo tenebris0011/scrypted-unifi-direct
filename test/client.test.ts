@@ -113,3 +113,35 @@ test('snapshot caller does not inherit an older long-running login deadline', as
     assert.ok(Date.now() - started < 100, 'snapshot waited for the existing login promise');
     (client as any).loginPromise = undefined;
 });
+
+test('requests with a body send Content-Length, never chunked encoding (UVC G3 login)', async t => {
+    const https = await import('https');
+    const { loadOrCreateEmulatorTls } = await import('../src/emulator-tls');
+    const store = new Map<string, string>();
+    const tlsIdentity = await loadOrCreateEmulatorTls({
+        getItem: k => store.get(k) ?? null, setItem: (k, v) => { store.set(k, v); },
+    });
+    const seen: { headers: any; body: string }[] = [];
+    const server = https.createServer(tlsIdentity, (req, res) => {
+        let body = '';
+        req.on('data', c => { body += c; });
+        req.on('end', () => {
+            seen.push({ headers: req.headers, body });
+            // Mimic old lighttpd: credentials only arrive with a Content-Length.
+            const ok = req.headers['content-length'] !== undefined && !req.headers['transfer-encoding']
+                && body === JSON.stringify({ username: 'ubnt', password: 'ubnt' });
+            res.writeHead(ok ? 200 : 401, ok ? { 'Set-Cookie': 'authId=abc; Path=/' } : {});
+            res.end(ok ? '{}' : '');
+        });
+    });
+    await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()));
+    t.after(() => server.close());
+    const client = new CameraApiClient('127.0.0.1', 'ubnt', 'ubnt');
+    t.after(() => client.destroy());
+    (client as any).port = (server.address() as any).port;
+
+    await client.login();
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].headers['content-length'], String(seen[0].body.length));
+    assert.equal(seen[0].headers['transfer-encoding'], undefined);
+});
