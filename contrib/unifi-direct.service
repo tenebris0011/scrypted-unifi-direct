@@ -1,0 +1,21 @@
+[Unit]
+Description=UniFi Direct (UniFi Protect cameras without an NVR)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=unifi-direct
+WorkingDirectory=/opt/unifi-direct
+ExecStart=/usr/bin/node /opt/unifi-direct/dist/main.js --config /etc/unifi-direct/config.json
+Environment=UNIFI_DIRECT_DATA_DIR=/var/lib/unifi-direct
+StateDirectory=unifi-direct
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

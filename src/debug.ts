@@ -1,17 +1,24 @@
 import fs from 'fs';
 
-// Lightweight file logger — Scrypted's in-memory plugin console is hard to read
-// during headless testing, so mirror key events to a file on the host.
-const PATH = '/tmp/unifi-direct.log';
+// Lightweight diagnostic file logger: mirrors key stream/camera events to a
+// file on the host for headless debugging (see the soak monitor script).
+let PATH = '/tmp/unifi-direct.log';
 const MAX_BYTES = 5 * 1024 * 1024;   // rotate at 5 MB so the log can't grow unbounded
 let sinceCheck = 0;
 // Keep the fd open across calls: one write syscall per line instead of the
 // open+write+close triple appendFileSync does (this runs on the same event loop
 // that pumps the media path).
 let fd: number | undefined;
-// Gated by the provider's "Debug file log" setting (default on). Off closes the
-// fd so the file can be deleted/rotated externally.
-let enabled = true;
+// Gated by the service's `debugLog` config (default off). Off closes the fd so
+// the file can be deleted/rotated externally.
+let enabled = false;
+
+export function setDbgPath(path: string) {
+    if (path === PATH) return;
+    try { if (fd !== undefined) fs.closeSync(fd); } catch { }
+    fd = undefined;
+    PATH = path;
+}
 
 export function setDbgEnabled(v: boolean) {
     enabled = v;

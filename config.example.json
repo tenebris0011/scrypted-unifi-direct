@@ -1,0 +1,30 @@
+{
+  "hostAddress": "192.168.1.100",
+  "dataDir": "./data",
+  "rtspPort": 7447,
+  "httpPort": 7880,
+  "httpToken": "change-me",
+  "ffmpegPath": "ffmpeg",
+  "debugLog": false,
+
+  "cameras": [
+    {
+      "name": "Front Door",
+      "host": "192.168.1.50",
+      "username": "ubnt",
+      "password": "camera-password",
+      "settings": {
+        "substream": "medium",
+        "detectObjectTypes": ["person", "vehicle"]
+      }
+    }
+  ],
+
+  "mqtt": {
+    "url": "mqtt://192.168.1.10:1883",
+    "username": "unifi-direct",
+    "password": "mqtt-password",
+    "topicPrefix": "unifi-direct",
+    "homeAssistantDiscovery": true
+  }
+}

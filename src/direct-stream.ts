@@ -121,7 +121,7 @@ type IngressPauseReason = 'flv-drain' | 'egress-pressure' | 'handoff';
  * One live direct stream for a camera+channel.
  *
  * The camera pushes UniFi "extendedFlv" to a TCP port we own; we de-trailer it to
- * standard FLV and feed the in-process RTSP muxer (native-rtsp.ts) that Scrypted
+ * standard FLV and feed the in-process RTSP muxer (native-rtsp.ts) that clients
  * connects out to like any native RTSP camera. Video is never re-encoded — the FLV
  * is demuxed and RTP-packetized in pure JS (no ffmpeg, no UDP hop).
  *
@@ -220,7 +220,7 @@ export class DirectStream {
             && !!this.cameraSocket && !this.cameraSocket.destroyed;
     }
 
-    /** RTSP url Scrypted connects to. Available after start() resolves. */
+    /** Loopback RTSP url of this stream. Available after start() resolves. */
     get url() { return this.serve?.url; }
 
     /** Connected RTSP clients (for the status line). */
@@ -308,7 +308,7 @@ export class DirectStream {
         if (this.streaming) return;
         // Propagate a lost-management-session race immediately. Swallowing it
         // leaves start() waiting the full 25 seconds for a push that was never
-        // commanded, while Scrypted could already be retrying a clean creation.
+        // commanded, while a client could already be retrying a clean creation.
         this.emulator.startStream(
             this.mac,
             this.channel,

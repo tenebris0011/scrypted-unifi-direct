@@ -1,4 +1,4 @@
-import { ObjectDetectionResult, ObjectsDetected } from '@scrypted/sdk';
+import type { ObjectDetectionResult, ObjectsDetected } from './types';
 
 // ---- smart-detect lifecycle tuning (mirrors Protect's event handling) ----
 /** Re-emit cadence for ObjectDetector while a smart event is ongoing, so a long
@@ -42,7 +42,7 @@ export interface DetectionHost {
 
 /**
  * Consumes the camera's smart-detect / motion management events and turns them
- * into Scrypted ObjectDetector emissions plus a derived MotionSensor state.
+ * into object-detection events plus a derived motion state.
  *
  * Mirrors how UniFi Protect itself consumes these camera messages (the
  * avclient EventSmartDetect dispatch + SmartDetectTrackService):

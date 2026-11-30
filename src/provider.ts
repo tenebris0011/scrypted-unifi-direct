@@ -1,29 +1,44 @@
-import sdk, {
-    Device,
-    DeviceCreator,
-    DeviceCreatorSettings,
-    DeviceProvider,
-    ScryptedDeviceBase,
-    ScryptedDeviceType,
-    ScryptedInterface,
-    ScryptedNativeId,
-    Setting,
-    Settings,
-    SettingValue,
-} from '@scrypted/sdk';
+import { EventEmitter } from 'events';
+import fs from 'fs';
+import path from 'path';
 import { CameraApiClient } from './client';
 import { ControllerEmulator } from './controller-emulator';
 import { PushPortRegistry } from './push-registry';
 import { AudioRtspServer, AUDIO_RTSP_PORT } from './audio-rtsp';
-import { UnifiCamera } from './camera';
+import { CHANNELS, DeviceEvent, UnifiCamera } from './camera';
 import { loadOrCreateEmulatorTls } from './emulator-tls';
-import { dbg, setDbgEnabled } from './debug';
-
-const { deviceManager } = sdk;
+import { dbg, setDbgEnabled, setDbgPath } from './debug';
+import { JsonFileStorage } from './storage';
+import { GatewayRoute, RtspGateway, RTSP_GATEWAY_PORT } from './rtsp-gateway';
+import type { CameraConfig, ServiceConfig } from './config';
+import { createLogger, Logger, Setting, SettingValue } from './types';
 
 const MGMT_PORT = 7442;
 
-export class UnifiDirectProvider extends ScryptedDeviceBase implements DeviceProvider, DeviceCreator, Settings {
+/** Lower-case, URL-safe form of a camera name for use in stream paths. */
+export function slugify(name: string): string {
+    return name.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+}
+
+export interface ProviderOptions {
+    hostAddress: string;
+    dataDir: string;
+    rtspPort?: number;
+    debugLog?: boolean;
+    debugLogPath?: string;
+}
+
+/**
+ * Owns the controller emulator, the shared push-port listeners, the stable
+ * RTSP gateway and audio endpoint, and every camera. Cameras are persisted in
+ * `<dataDir>/cameras/<id>.json`; service-wide state (the emulator's TLS
+ * identity) in `<dataDir>/service.json`.
+ *
+ * Emits `camera-added` / `camera-removed` (camera) and forwards every camera
+ * change notification as `camera-event` (camera, event, data).
+ */
+export class UnifiDirectProvider extends EventEmitter {
+    readonly console: Logger = createLogger('unifi-direct');
     private cameras = new Map<string, UnifiCamera>();
     public emulator: ControllerEmulator | undefined;
     // Shared listeners for the fixed per-track push ports (17550-17552): the
@@ -31,6 +46,8 @@ export class UnifiDirectProvider extends ScryptedDeviceBase implements DevicePro
     readonly pushRegistry = new PushPortRegistry();
     // Stable audio-only RTSP endpoints (17553), started lazily on first enable.
     private audioServer: AudioRtspServer | undefined;
+    private gateway: RtspGateway | undefined;
+    readonly storage: JsonFileStorage;
     private pairTimer: ReturnType<typeof setInterval> | undefined;
     private healthTimer: ReturnType<typeof setInterval> | undefined;
     private initialRepairTimer: ReturnType<typeof setTimeout> | undefined;
@@ -42,11 +59,51 @@ export class UnifiDirectProvider extends ScryptedDeviceBase implements DevicePro
 
     private initError: string | undefined;
 
-    constructor(nativeId?: string) {
-        super(nativeId);
-        this.storage.removeItem('cameraPorts');   // legacy per-camera port map
-        setDbgEnabled(this.storage.getItem('fileLog') !== 'false');
+    constructor(readonly options: ProviderOptions) {
+        super();
+        if (options.debugLogPath) setDbgPath(options.debugLogPath);
+        setDbgEnabled(!!options.debugLog);
+        fs.mkdirSync(path.join(options.dataDir, 'cameras'), { recursive: true });
+        this.storage = new JsonFileStorage(path.join(options.dataDir, 'service.json'));
+        this.loadCameras();
+    }
+
+    /** Build from a loaded config, seeding cameras listed in it. */
+    static async fromConfig(cfg: ServiceConfig): Promise<UnifiDirectProvider> {
+        const provider = new UnifiDirectProvider({
+            hostAddress: cfg.hostAddress,
+            dataDir: cfg.dataDir,
+            rtspPort: cfg.rtspPort,
+            debugLog: cfg.debugLog,
+            debugLogPath: cfg.debugLogPath,
+        });
+        for (const c of cfg.cameras) await provider.upsertConfiguredCamera(c);
+        return provider;
+    }
+
+    /** Start the emulator, listeners and timers (retries on failure). */
+    start(): Promise<void> {
         this.startInit();
+        return this.initPromise ?? Promise.resolve();
+    }
+
+    private loadCameras() {
+        const dir = path.join(this.options.dataDir, 'cameras');
+        for (const f of fs.readdirSync(dir)) {
+            if (!f.endsWith('.json')) continue;
+            const id = f.slice(0, -5);
+            try { this.attachCamera(id, new JsonFileStorage(path.join(dir, f))); }
+            catch (e) { this.console.error(`cannot load camera state ${f}:`, (e as Error)?.message); }
+        }
+    }
+
+    private attachCamera(id: string, storage: JsonFileStorage): UnifiCamera {
+        const cam = new UnifiCamera(this, id, storage);
+        for (const event of Object.values(DeviceEvent))
+            cam.on(event, (data: any) => this.emit('camera-event', cam, event, data));
+        this.cameras.set(id, cam);
+        cam.onManagementConnectionChanged(!!this.emulator?.isOnline(cam.mac));
+        return cam;
     }
 
     private startInit() {
@@ -63,6 +120,7 @@ export class UnifiDirectProvider extends ScryptedDeviceBase implements DevicePro
         let emulator: ControllerEmulator | undefined;
         try {
             const tlsIdentity = await loadOrCreateEmulatorTls(this.storage, this.console);
+            this.storage.flush();
             if (this.shuttingDown) return;
             emulator = new ControllerEmulator(MGMT_PORT, this.console, tlsIdentity);
             this.emulator = emulator;
@@ -70,7 +128,7 @@ export class UnifiDirectProvider extends ScryptedDeviceBase implements DevicePro
                 // handler runs inside a socket 'data' path — never let it throw.
                 try {
                     if (this.shuttingDown) return;
-                    this.console.log('[unifi-direct] camera online:', mac);
+                    this.console.log('camera online:', mac);
                     for (const cam of this.cameras.values())
                         if (cam.mac === mac) {
                             cam.onManagementConnectionChanged(true);
@@ -81,17 +139,18 @@ export class UnifiDirectProvider extends ScryptedDeviceBase implements DevicePro
                                 .then(() => cam.applyZones())
                                 .then(() => cam.applyAudioTuning())
                                 .then(() => cam.applySsh())
+                                .then(() => cam.warmStreams())
                                 .catch(e => dbg('online import/apply failed', mac, (e as Error)?.message));
                         }
                 } catch (e) { dbg('online handler failed', mac, (e as Error)?.message); }
             });
             emulator.on('offline', (mac: string) => {
                 // Management can reconnect independently of an active media push.
-                // Publish Online=false immediately, but only reap streams already
+                // Publish online=false immediately, but only reap streams already
                 // known dead instead of disrupting healthy viewers.
                 try {
                     if (this.shuttingDown) return;
-                    this.console.log('[unifi-direct] camera offline:', mac);
+                    this.console.log('camera offline:', mac);
                     for (const cam of this.cameras.values())
                         if (cam.mac === mac) {
                             cam.onManagementConnectionChanged(false);
@@ -116,16 +175,14 @@ export class UnifiDirectProvider extends ScryptedDeviceBase implements DevicePro
                 return;
             }
 
-            // load existing cameras so their sessions/pairing resume
-            for (const nativeId of deviceManager.getNativeIds()) {
-                if (this.shuttingDown) break;
-                if (nativeId && nativeId.startsWith('cam:')) {
-                    const cam = await this.getDevice(nativeId);
-                    // Re-report existing children so descriptor additions (such
-                    // as Online) apply on upgrade, not only to newly added cameras.
-                    const name = cam.providedName || cam.name || cam.storage.getItem('host') || nativeId;
-                    await deviceManager.onDeviceDiscovered(this.deviceDescriptor(nativeId, name));
-                }
+            if (!this.gateway) {
+                const gateway = new RtspGateway(this.options.rtspPort ?? RTSP_GATEWAY_PORT,
+                    (camera, channel, host) => this.resolveGatewayRoute(camera, channel, host));
+                this.gateway = gateway;
+                await gateway.start().catch(e => {
+                    if (this.gateway === gateway) this.gateway = undefined;
+                    throw e;
+                });
             }
             if (this.shuttingDown) return;
             // bring the audio endpoint up if any camera has it enabled
@@ -137,14 +194,14 @@ export class UnifiDirectProvider extends ScryptedDeviceBase implements DevicePro
                 this.initialRepairTimer = undefined;
                 void this.repairAll();
             }, 3000);
-            // health watchdog: reap dead/stalled streams so consumers reconnect fresh.
+            // health watchdog: reap dead/stalled/idle streams; re-warm the rest.
             this.healthTimer = setInterval(() => this.reapAll(), 15000);
             this.initAttempt = 0;
             this.initError = undefined;
+            this.console.log(`controller emulator listening on ${MGMT_PORT}; RTSP on ${this.gateway?.boundPort}`);
         } catch (e) {
-            // e.g. EADDRINUSE on 7442 while an old plugin process lingers through a
-            // reload. Without a retry the plugin would sit dead until manually
-            // restarted — retry with backoff instead.
+            // e.g. EADDRINUSE while an old process lingers. Retry with backoff
+            // rather than sitting dead until manually restarted.
             try {
                 emulator?.removeAllListeners();
                 await emulator?.stop();
@@ -189,17 +246,58 @@ export class UnifiDirectProvider extends ScryptedDeviceBase implements DevicePro
         if (this.shuttingDown) return;
         for (const cam of this.cameras.values()) {
             try { cam.reapDeadStreams(); } catch { }
+            cam.warmStreams?.().catch(() => { });
         }
     }
 
     getPushAddress(): string | undefined {
-        return this.storage.getItem('scryptedAddress') || undefined;
+        return this.options.hostAddress || undefined;
+    }
+
+    /** Stable public RTSP URL of a camera's primary (or named) channel. */
+    rtspUrl(cam: UnifiCamera, channel?: string): string {
+        const port = this.options.rtspPort ?? RTSP_GATEWAY_PORT;
+        return `rtsp://${this.getPushAddress() || '<host-address>'}:${port}/${this.publicId(cam)}${channel ? `/${channel}` : ''}`;
+    }
+
+    /** The path segment used for a camera in URLs: its name slug if unique,
+     * otherwise its id. The MAC and id are always accepted as well. */
+    publicId(cam: UnifiCamera): string {
+        const slug = slugify(cam.name);
+        if (slug && [...this.cameras.values()].filter(c => slugify(c.name) === slug).length === 1)
+            return slug;
+        return cam.id;
+    }
+
+    /** Find a camera by id, MAC (any separators/case) or name slug. */
+    findCamera(ref: string): UnifiCamera | undefined {
+        const byId = this.cameras.get(ref);
+        if (byId) return byId;
+        const mac = ref.replace(/[:-]/g, '').toUpperCase();
+        const slug = slugify(ref);
+        for (const cam of this.cameras.values())
+            if ((cam.mac && cam.mac === mac) || (slug && slugify(cam.name) === slug)) return cam;
+        return undefined;
+    }
+
+    listCameras(): UnifiCamera[] {
+        return [...this.cameras.values()];
+    }
+
+    private async resolveGatewayRoute(ref: string, channel: string | undefined, host: string): Promise<GatewayRoute | undefined> {
+        const cam = this.findCamera(ref);
+        if (!cam) return undefined;
+        if (channel && !CHANNELS[channel] && channel !== 'main' && channel !== 'sub') return undefined;
+        const { stream } = await cam.getVideoStream({ id: channel });
+        const handle = stream.serveHandle;
+        if (!handle) throw new Error('stream has no serve handle');
+        return { handle, baseUrl: `rtsp://${host}/${encodeURIComponent(ref)}${channel ? `/${channel}` : ''}` };
     }
 
     /** Start the shared audio-only RTSP listener (idempotent). */
     ensureAudioRtspServer(): Promise<void> {
         if (this.shuttingDown)
-            return Promise.reject(new Error('provider is shutting down'));
+            return Promise.reject(new Error('service is shutting down'));
         if (!this.audioServer)
             this.audioServer = new AudioRtspServer(AUDIO_RTSP_PORT, key => this.resolveAudioSource(key));
         return this.audioServer.start();
@@ -215,59 +313,39 @@ export class UnifiDirectProvider extends ScryptedDeviceBase implements DevicePro
         return undefined;
     }
 
-    async getSettings(): Promise<Setting[]> {
-        let status: string;
-        if (this.initError) {
-            status = `emulator FAILED: ${this.initError} (retrying)`;
-        } else if (!this.emulator) {
-            status = 'emulator starting…';
-        } else {
-            const online = this.emulator.onlineMacs();
-            const known = [...this.cameras.values()].filter(c => c.mac).length;
-            status = `emulator listening on ${MGMT_PORT} · cameras connected: ${online.length}/${known}`
-                + (online.length ? ` (${online.join(', ')})` : '');
-        }
-        return [
-            { key: 'providerStatus', title: 'Status', readonly: true, value: status, type: 'string' },
-            {
-                key: 'scryptedAddress',
-                title: 'Scrypted address (reachable from camera)',
-                description: 'IP of this Scrypted server as the cameras reach it. Cameras are paired to this address and stream directly here. Requires firewall access on TCP 7442 and 17550-17552.',
-                placeholder: '192.168.1.100',
-                value: this.storage.getItem('scryptedAddress') || '',
-                type: 'string',
-            },
-            {
-                key: 'fileLog',
-                title: 'Debug file log',
-                description: 'Mirror diagnostic events to /tmp/unifi-direct.log on the Scrypted host (rotated at 5 MB). Useful for headless debugging; turn off to stop writing to disk.',
-                value: this.storage.getItem('fileLog') !== 'false',
-                type: 'boolean',
-            },
-        ];
-    }
-    async putSetting(key: string, value: SettingValue): Promise<void> {
-        this.storage.setItem(key, String(value));
-        if (key === 'fileLog') setDbgEnabled(value === true || value === 'true');
-        await this.onDeviceEvent(ScryptedInterface.Settings, undefined);
-        this.repairAll();
+    status() {
+        const online = this.emulator?.onlineMacs() ?? [];
+        return {
+            emulator: this.initError ? `failed: ${this.initError} (retrying)` : this.emulator ? 'listening' : 'starting',
+            managementPort: MGMT_PORT,
+            rtspPort: this.gateway?.boundPort ?? this.options.rtspPort ?? RTSP_GATEWAY_PORT,
+            hostAddress: this.getPushAddress(),
+            camerasConnected: online.length,
+            camerasKnown: this.cameras.size,
+        };
     }
 
-    // ---- DeviceCreator ----
-    async getCreateDeviceSettings(): Promise<Setting[]> {
+    // ---- camera management ----
+    /** Fields the HTTP API asks for when adding a camera. */
+    getCreateDeviceSettings(): Setting[] {
         return [
             { key: 'host', title: 'Camera IP / Host', type: 'string', placeholder: '192.168.1.50' },
             { key: 'username', title: 'Username', type: 'string', placeholder: 'ubnt' },
             { key: 'password', title: 'Password', type: 'password' },
+            { key: 'name', title: 'Name (optional)', type: 'string' },
         ];
     }
 
-    async createDevice(settings: DeviceCreatorSettings): Promise<string> {
-        if (this.shuttingDown) throw new Error('provider is shutting down');
+    /** Probe a camera, persist it, and start pairing. Returns the camera. */
+    async createDevice(settings: Record<string, SettingValue>): Promise<UnifiCamera> {
+        if (this.shuttingDown) throw new Error('service is shutting down');
         const host = String(settings.host || '').trim();
         const username = String(settings.username || '').trim();
         const password = String(settings.password || '');
         if (!host) throw new Error('camera IP/host is required');
+        if (!username || !password) throw new Error('camera username and password are required');
+        const existing = [...this.cameras.values()].find(c => c.storage.getItem('host') === host);
+        if (existing) throw new Error(`camera ${host} already exists (${existing.id})`);
 
         const probe = new CameraApiClient(host, username, password, this.console);
         let status;
@@ -276,66 +354,73 @@ export class UnifiDirectProvider extends ScryptedDeviceBase implements DevicePro
             status = await probe.getStatus();
             mac = await probe.getMac();
         } finally {
-            // The probe owns a keep-alive HTTPS agent just like a long-lived
-            // camera client. Never leave its pooled socket behind after create.
+            // The probe owns a keep-alive HTTPS agent; never leave its pooled
+            // socket behind.
             probe.destroy();
         }
-        const name = status.hostName || status.board?.name || host;
-        const nativeId = `cam:${host}`;
+        const name = String(settings.name || '').trim() || status.hostName || status.board?.name || host;
+        const cam = this.addCamera({ host, username, password, name }, mac);
+        this.console.log(`added ${name} (${host}) mac=${mac}`);
+        return cam;
+    }
 
-        const id = await deviceManager.onDeviceDiscovered(this.deviceDescriptor(nativeId, name));
-        const cam = await this.getDevice(nativeId);
-        cam.storage.setItem('host', host);
-        cam.storage.setItem('username', username);
-        cam.storage.setItem('password', password);
-        cam.storage.setItem('mac', mac);
-        this.console.log(`[unifi-direct] added ${name} (${host}) mac=${mac}`);
-        cam.ensurePaired().catch(() => { });
+    private newCameraId(mac: string | undefined, host: string): string {
+        const base = (mac || '').replace(/[^0-9A-Fa-f]/g, '').toUpperCase() || slugify(host) || 'camera';
+        let id = base;
+        for (let i = 2; this.cameras.has(id); i++) id = `${base}-${i}`;
         return id;
     }
 
-    private deviceDescriptor(nativeId: string, name: string): Device {
-        return {
-            nativeId, name,
-            type: ScryptedDeviceType.Camera,
-            interfaces: [
-                ScryptedInterface.Camera,
-                ScryptedInterface.VideoCamera,
-                ScryptedInterface.Settings,
-                ScryptedInterface.MotionSensor,
-                ScryptedInterface.ObjectDetector,
-                ScryptedInterface.Online,
-            ],
-            info: { manufacturer: 'Ubiquiti', model: 'UniFi Protect Camera (direct)' },
-        };
+    private addCamera(c: CameraConfig, mac?: string): UnifiCamera {
+        const id = this.newCameraId(mac, c.host);
+        const storage = new JsonFileStorage(path.join(this.options.dataDir, 'cameras', `${id}.json`));
+        storage.setItem('host', c.host);
+        storage.setItem('username', c.username);
+        storage.setItem('password', c.password);
+        if (c.name) storage.setItem('name', c.name);
+        if (mac) storage.setItem('mac', mac);
+        storage.flush();
+        const cam = this.attachCamera(id, storage);
+        this.emit('camera-added', cam);
+        if (this.emulator) cam.ensurePaired().catch(() => { });
+        return cam;
     }
 
-    async getDevice(nativeId: ScryptedNativeId): Promise<UnifiCamera> {
-        if (this.shuttingDown) throw new Error('provider is shutting down');
-        const key = nativeId || '';
-        let cam = this.cameras.get(key);
-        if (!cam) {
-            cam = new UnifiCamera(this, key);
-            this.cameras.set(key, cam);
-            cam.onManagementConnectionChanged(!!this.emulator?.isOnline(cam.mac));
+    /** Reconcile one camera from the config file: add it if unknown, keep its
+     * credentials in sync, and seed its initial settings once. */
+    async upsertConfiguredCamera(c: CameraConfig): Promise<UnifiCamera> {
+        let cam = [...this.cameras.values()].find(x => x.storage.getItem('host') === c.host);
+        if (!cam) cam = this.addCamera(c);
+        else {
+            for (const key of ['username', 'password'] as const)
+                if (cam.storage.getItem(key) !== c[key]) await cam.putSetting(key, c[key]);
+            if (c.name && !cam.storage.getItem('name')) cam.storage.setItem('name', c.name);
+        }
+        if (c.settings && cam.storage.getItem('configSeeded') !== 'true') {
+            for (const [key, value] of Object.entries(c.settings)) {
+                try { await cam.putSetting(key, value); }
+                catch (e) { this.console.warn(`config setting ${key} for ${c.host} rejected:`, (e as Error)?.message); }
+            }
+            cam.storage.setItem('configSeeded', 'true');
         }
         return cam;
     }
 
-    async releaseDevice(id: string, nativeId: ScryptedNativeId): Promise<void> {
-        const key = nativeId || '';
-        const cam = this.cameras.get(key);
-        if (cam) {
-            // Remove first so an emulator event racing release cannot call back
-            // into a half-disposed camera.
-            this.cameras.delete(key);
-            await cam.release();
-        }
+    async removeCamera(ref: string): Promise<boolean> {
+        const cam = this.findCamera(ref);
+        if (!cam) return false;
+        // Remove first so an emulator event racing release cannot call back
+        // into a half-disposed camera.
+        this.cameras.delete(cam.id);
+        cam.removeAllListeners();
+        await cam.release();
+        (cam.storage as JsonFileStorage).destroy?.();
+        this.emit('camera-removed', cam);
+        return true;
     }
 
-    /** Idempotent owner cleanup for tests and any future SDK lifecycle hook.
-     * The provider's release() hook delegates here, while tests may call this
-     * directly and await full listener/port teardown. */
+    /** Idempotent owner cleanup: stops timers, cameras and every listener,
+     * resolving once all ports are released. */
     shutdown(): Promise<void> {
         if (!this.shutdownPromise) {
             this.shuttingDown = true;
@@ -344,10 +429,7 @@ export class UnifiDirectProvider extends ScryptedDeviceBase implements DevicePro
         return this.shutdownPromise;
     }
 
-    /** Compatibility lifecycle entry point for hosts that call release on a
-     * provider. SDK 0.5.59 does not declare a provider-unload hook, but returning
-     * the owner promise lets any host that observes thenables wait until every
-     * listener has actually released its port before loading a new generation. */
+    /** Alias of shutdown(). */
     release(): Promise<void> {
         return this.shutdown();
     }
@@ -364,6 +446,14 @@ export class UnifiDirectProvider extends ScryptedDeviceBase implements DevicePro
         const cameras = [...this.cameras.values()];
         this.cameras.clear();
         await Promise.allSettled(cameras.map(cam => cam.release()));
+        for (const cam of cameras) {
+            try { (cam.storage as any)?.flush?.(); } catch { }
+        }
+        try { (this.storage as any)?.flush?.(); } catch { }
+
+        const gateway = this.gateway;
+        this.gateway = undefined;
+        await gateway?.stop();
 
         const audioServer = this.audioServer;
         this.audioServer = undefined;

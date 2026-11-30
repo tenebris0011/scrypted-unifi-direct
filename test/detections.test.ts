@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ObjectsDetected } from '@scrypted/sdk';
+import type { ObjectsDetected } from '../src/types';
 import { DetectionEngine, DetectionHost } from '../src/detections';
 
 const FOV = { w: 2688, h: 1512 };

@@ -20,3 +20,7 @@ __pycache__/
 /.tmp-*
 /soak-runs/
 /*.log
+
+# local service config and state
+/config.json
+/data/

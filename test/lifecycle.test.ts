@@ -1,27 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-// The published SDK package is a Scrypted-runtime shim and is not directly
-// executable in this plain Node test process. Load the two lifecycle owners
-// against the minimal SDK surface their module initializers need.
-const ModuleLoader = require('module') as any;
-const originalLoad = ModuleLoader._load;
-ModuleLoader._load = function (request: string, parent: any, isMain: boolean) {
-    if (request === '@scrypted/sdk') {
-        return {
-            __esModule: true,
-            default: { deviceManager: {}, mediaManager: {}, systemManager: {} },
-            ScryptedDeviceBase: class { },
-            ScryptedInterface: { Settings: 'Settings', Online: 'Online' },
-            ScryptedDeviceType: { Camera: 'Camera' },
-        };
-    }
-    return originalLoad.call(this, request, parent, isMain);
-};
-const { UnifiCamera } = require('../src/camera') as typeof import('../src/camera');
-const { CameraZoneManager } = require('../src/camera-zones') as typeof import('../src/camera-zones');
-const { UnifiDirectProvider } = require('../src/provider') as typeof import('../src/provider');
-ModuleLoader._load = originalLoad;
+import { UnifiCamera } from '../src/camera';
+import { CameraZoneManager } from '../src/camera-zones';
+import { UnifiDirectProvider } from '../src/provider';
 
 test('camera release is idempotent and clears owned clients, streams, waits, and snapshots', async () => {
     let streamStops = 0;

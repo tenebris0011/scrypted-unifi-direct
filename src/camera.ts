@@ -1,22 +1,5 @@
-import sdk, {
-    Camera,
-    MediaObject,
-    MotionSensor,
-    ObjectDetector,
-    RequestMediaStreamOptions,
-    RequestPictureOptions,
-    ResponseMediaStreamOptions,
-    ResponsePictureOptions,
-    ScryptedDeviceBase,
-    ScryptedInterface,
-    Setting,
-    Settings,
-    SettingValue,
-    VideoCamera,
-    FFmpegInput,
-    Online,
-} from '@scrypted/sdk';
 import { createHash } from 'crypto';
+import { EventEmitter } from 'events';
 import { CameraApiClient } from './client';
 import {
     AAC_AUDIO_PROFILE,
@@ -36,9 +19,47 @@ import { DetectionEngine } from './detections';
 import { inspectSnapshotVisual, jpegDimensions, SnapshotManager, SnapshotRequestTrace } from './snapshots';
 import { AUDIO_RTSP_PORT } from './audio-rtsp';
 import { dbg } from './debug';
+import { ffmpegRtspFrame } from './ffmpeg';
 import type { UnifiDirectProvider } from './provider';
+import type {
+    KeyValueStorage, Logger, ObjectsDetected, RequestPictureOptions, Setting, SettingValue,
+} from './types';
+import { createLogger } from './types';
 
-const { mediaManager, systemManager } = sdk;
+/** Change notifications a camera publishes (consumed by the HTTP API's event
+ * stream and the MQTT bridge). */
+export const DeviceEvent = {
+    Settings: 'settings',
+    VideoCamera: 'streams',
+    ObjectDetector: 'detection',
+    Motion: 'motion',
+    Online: 'online',
+} as const;
+export type DeviceEventName = typeof DeviceEvent[keyof typeof DeviceEvent];
+
+export interface MediaStreamOptions {
+    id: string;
+    name: string;
+    container: 'rtsp';
+    video: { codec: string; width: number; height: number };
+    audio?: { codec: string; sampleRate?: number; bitrate?: number };
+    metadata?: Record<string, any>;
+}
+
+export interface PictureOptions {
+    id: string;
+    name: string;
+    picture?: { width: number; height: number };
+    canResize: boolean;
+    staleDuration: number;
+}
+
+/** A live stream for one channel: a loopback RTSP URL served in-process. */
+export interface VideoStreamResult {
+    url: string;
+    stream: DirectStream;
+    mediaStreamOptions: MediaStreamOptions;
+}
 
 /** Default per-camera detection classes (global enable + exclude coverage). */
 const DEFAULT_OBJECT_TYPES = ['person', 'vehicle', 'animal', 'package'];
@@ -63,7 +84,10 @@ export const CHANNELS: Record<string, { track: string; label: string; w: number;
  *  camera sustains concurrent per-track pushes. */
 const TRACK_PORTS: Record<string, number> = { video1: 17550, video2: 17551, video3: 17552 };
 
-export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCamera, Settings, MotionSensor, ObjectDetector, Online {
+export class UnifiCamera extends EventEmitter {
+    console: Logger;
+    private motionState = false;
+    private onlineState = false;
     private client: CameraApiClient | undefined;
     private clientConfig: { host: string; username: string; password: string } | undefined;
     private streams = new Map<string, DirectStream>();
@@ -82,11 +106,9 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
     // Detection runs on the full sensor FoV regardless of the streamed channel.
     private detections = new DetectionEngine(CHANNELS.high, {
         log: (...a) => this.console.log(...a),
-        // onDeviceEvent is an RPC that rejects when the Scrypted link is degraded
-        // — exactly when a busy camera keeps emitting. An unhandled rejection
-        // here would take down the whole plugin process.
+        // Listener failures must never escape into the camera's socket path.
         emitDetected: d => {
-            this.onDeviceEvent(ScryptedInterface.ObjectDetector, d)
+            this.onDeviceEvent(DeviceEvent.ObjectDetector, d)
                 .catch(e => dbg('emitDetected failed', this.mac, (e as Error)?.message));
         },
         setMotionDetected: active => { if (this.motionDetected !== active) this.motionDetected = active; },
@@ -102,26 +124,55 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
         cacheTtlMs: () => this.snapshotCacheTtlMs,
         latestKeyframe: () => this.streams.get(this.channel.track)?.latestKeyframe(),
         streamJpeg: async () => {
-            const proxy = systemManager.getDeviceById<VideoCamera>(this.id);
-            if (!proxy?.getVideoStream) throw new Error('video stream proxy unavailable');
-            const mo = await proxy.getVideoStream({ id: this.channelKey });
-            return mediaManager.convertMediaObjectToBuffer(mo, 'image/jpeg');
+            const { url } = await this.getVideoStream({ id: this.channelKey });
+            return ffmpegRtspFrame(url);
         },
         mjpgSnapshot: () => this.getClient().getSnapshot(),
     }, {
         inspectJpeg: inspectSnapshotVisual,
     });
 
-    constructor(public provider: UnifiDirectProvider, nativeId: string) {
-        super(nativeId);
-        // Start with motion clear: motion is derived from live holds (see
-        // DetectionEngine.recomputeMotion), so a value persisted across a plugin
-        // restart would otherwise stay latched forever with no hold to release it.
-        this.motionDetected = false;
+    constructor(public provider: UnifiDirectProvider, readonly id: string, readonly storage: KeyValueStorage) {
+        super();
+        this.console = createLogger(`camera ${id}`);
+        // Motion starts clear: it is derived from live holds (see
+        // DetectionEngine.recomputeMotion), never restored across restarts.
+        this.motionState = false;
         // These cameras have no native full-res still API
         // (firmware fullHdSnapshot=false), so — exactly like UniFi Protect's media
         // server — we decode the still from the live HIGH stream. Doing it here
         // lets us apply a configurable TTL cache across ALL snapshot consumers.
+    }
+
+    /** Friendly name (from config/API), falling back to the host. */
+    get name(): string {
+        return this.storage.getItem('name') || this.storage.getItem('host') || this.id;
+    }
+
+    get motionDetected(): boolean { return this.motionState; }
+    set motionDetected(active: boolean) {
+        if (this.motionState === active) return;
+        this.motionState = active;
+        this.onDeviceEvent(DeviceEvent.Motion, active).catch(() => { });
+    }
+
+    /** Management (WSS) connection state. */
+    get online(): boolean { return this.onlineState; }
+    set online(value: boolean) {
+        if (this.onlineState === value) return;
+        this.onlineState = value;
+        this.onDeviceEvent(DeviceEvent.Online, value).catch(() => { });
+    }
+
+    /** Publish a change notification. Async-shaped so callers can chain
+     * `.catch` exactly as before; listener errors never propagate. */
+    onDeviceEvent(event: DeviceEventName, data: any): Promise<void> {
+        try {
+            if (typeof this.emit === 'function') this.emit(event, data);
+        } catch (e) {
+            dbg('device event listener failed', this.mac, event, (e as Error)?.message);
+        }
+        return Promise.resolve();
     }
 
     private get fullResSnapshots(): boolean {
@@ -246,7 +297,7 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
         dbg('audio profile changed', this.mac, previous, '->', next, '; resetting all streams');
         this.resetStreams();
         this.snapshots.clearCache();
-        this.onDeviceEvent(ScryptedInterface.VideoCamera, undefined)
+        this.onDeviceEvent(DeviceEvent.VideoCamera, undefined)
             .catch(e => dbg('audio profile event failed', this.mac, (e as Error)?.message));
     }
 
@@ -356,11 +407,11 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
     }
 
     // ---- pairing ----
-    /** Point the camera at the Scrypted host so it connects to our emulator. */
+    /** Point the camera at this host so it connects to our emulator. */
     async ensurePaired(): Promise<void> {
         if (this.released) return;
         const addr = this.provider.getPushAddress();
-        if (!addr) throw new Error('set "Scrypted address (reachable from camera)" in the plugin settings');
+        if (!addr) throw new Error('hostAddress (this host as reachable from the camera) is not configured');
         if (this.mac && this.provider.emulator?.isOnline(this.mac)) return;
         try {
             // Don't hammer the camera's login endpoint from the 30s repair timer
@@ -401,7 +452,7 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
     }
 
     // ---- Camera (snapshot) ----
-    async takePicture(options?: RequestPictureOptions): Promise<MediaObject> {
+    async takePicture(options?: RequestPictureOptions): Promise<Buffer> {
         const started = Date.now();
         const diagnostics = this.snapshotDiagnostics;
         const trace: SnapshotRequestTrace | undefined = diagnostics
@@ -414,7 +465,7 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
             // Keeping those stages together prevents a bounded capture from
             // being followed by an unbounded image-worker RPC in the HAP path.
             jpeg = await this.snapshots.getPicture(options, trace);
-            return await mediaManager.createMediaObject(jpeg, 'image/jpeg', { sourceId: this.id });
+            return jpeg;
         } catch (e) {
             error = e as Error;
             throw e;
@@ -448,7 +499,7 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
         }
     }
 
-    async getPictureOptions(): Promise<ResponsePictureOptions[]> {
+    async getPictureOptions(): Promise<PictureOptions[]> {
         const c = this.channel;
         return this.fullResSnapshots
             ? [{
@@ -464,7 +515,7 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
     // ---- Zones (native UniFi zone config over the mgmt channel) ----
     /**
      * One-time import of zones already configured on the camera so they show up in
-     * Scrypted. Reads every zone type non-destructively (verified on-camera):
+     * the zone editor. Reads every zone type non-destructively (verified on-camera):
      *  - privacy masks from the local HTTP `isp.masks`;
      *  - smart-detect / exclude / line / loiter zones from an empty
      *    `ChangeSmartDetectSettings {}` read (state echoed under `.payload`);
@@ -712,7 +763,7 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
     private mediaStreamOptions(
         channelKey: string,
         audioProfile: SerializerAudioProfile | ServedAudioParams | undefined,
-    ): ResponseMediaStreamOptions {
+    ): MediaStreamOptions {
         const c = CHANNELS[channelKey] || CHANNELS.high;
         const audio = audioProfile?.codec === 'opus'
             ? { codec: 'opus', sampleRate: 48000, bitrate: audioProfile.bitRate }
@@ -721,8 +772,6 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
             id: channelKey,
             name: `${c.label} ${c.w}x${c.h} (direct)`,
             container: 'rtsp',
-            tool: 'scrypted',
-            source: 'local',
             video: { codec: this.codec, width: c.w, height: c.h },
             ...(audio ? { audio } : {}),
             ...(audioProfile?.codec === 'opus' ? {
@@ -741,7 +790,7 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
         };
     }
 
-    async getVideoStreamOptions(): Promise<ResponseMediaStreamOptions[]> {
+    async getVideoStreamOptions(): Promise<MediaStreamOptions[]> {
         const advertisedAudioProfile = await this.preferredAudioProfile();
         return this.advertisedChannels().map(k => {
             const live = this.streams.get(CHANNELS[k].track);
@@ -749,7 +798,18 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
         });
     }
 
-    async getVideoStream(options?: RequestMediaStreamOptions): Promise<MediaObject> {
+    /** Resolve an advertised channel id (or stable alias) to a channel key. */
+    resolveChannel(requested?: string): string {
+        const advertised = this.advertisedChannels();
+        if (requested && advertised.includes(requested)) return requested;
+        // Stable aliases for consumers that should not track the configured
+        // channel: "main" is the primary channel, "sub" the secondary stream.
+        if (requested === 'main') return this.channelKey;
+        if (requested === 'sub' && this.substream !== 'none') return this.substream;
+        return this.channelKey;
+    }
+
+    async getVideoStream(options?: { id?: string }): Promise<VideoStreamResult> {
         if (this.released) throw new Error('camera has been released');
         const emulator = this.provider.emulator;
         if (!emulator) throw new Error('controller emulator not started');
@@ -758,8 +818,7 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
         // port, so they can't collide). A stale requested id — a consumer that
         // cached a since-removed channel setting — is coerced to the configured
         // channel rather than honored.
-        const advertised = this.advertisedChannels();
-        const channelKey = options?.id && advertised.includes(options.id) ? options.id : this.channelKey;
+        const channelKey = this.resolveChannel(options?.id);
         if (options?.id && options.id !== channelKey)
             dbg('getVideoStream', this.mac, 'coercing requested channel', options.id, '->', channelKey);
         const chan = CHANNELS[channelKey] || CHANNELS.high;
@@ -769,7 +828,7 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
         await this.waitOnline(emulator, 25000);
         if (this.released) throw new Error('camera has been released');
         if (!emulator.isOnline(this.mac))
-            throw new Error(`camera ${this.mac} has not connected to the Scrypted controller emulator yet`);
+            throw new Error(`camera ${this.mac} has not connected to the controller emulator yet`);
         dbg('getVideoStream', this.mac, 'proceeding, online now', emulator.isOnline(this.mac));
 
         // reuse a persistent per-channel stream (prebuffer + viewers share it).
@@ -783,13 +842,8 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
         const url = stream.url!;
         dbg('getVideoStream', this.mac, 'serving', url);
 
-        const ffmpegInput: FFmpegInput = {
-            url,
-            container: 'rtsp',
-            inputArguments: ['-rtsp_transport', 'tcp', '-i', url],
-            mediaStreamOptions: this.mediaStreamOptions(channelKey, stream.audioParams),
-        };
-        return mediaManager.createFFmpegMediaObject(ffmpegInput, { sourceId: this.id });
+        this.lastStreamUse.set(chan.track, Date.now());
+        return { url, stream, mediaStreamOptions: this.mediaStreamOptions(channelKey, stream.audioParams) };
     }
 
     private async getOrCreateStream(
@@ -871,14 +925,45 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
      * reconnect, which rebuilds a fresh stream on the next getVideoStream. Only
      * reaps built streams, never one mid-creation.
      */
-    // Rebuild history for the status line (in-memory; resets with the plugin).
+    // Rebuild history for the status line (in-memory; resets with the service).
     private streamRebuilds = 0;
     private lastRebuild?: number;
 
+    /** When a stream had its last RTSP client (or snapshot use) this long ago
+     * and the camera is not set to keep streams warm, stop the camera push. */
+    static readonly IDLE_STREAM_MS = 60_000;
+    private lastStreamUse = new Map<string, number>();
+
+    /** Keep advertised streams running even with no clients (default on):
+     * instant client startup, GOP replay, and full-resolution snapshots. */
+    get keepWarm(): boolean { return this.storage.getItem('prebuffer') !== 'false'; }
+
+    /** Start every advertised channel's stream so clients join instantly. */
+    async warmStreams(): Promise<void> {
+        if (this.released || !this.keepWarm) return;
+        const emulator = this.provider.emulator;
+        if (!emulator || !this.mac || !emulator.isOnline(this.mac)) return;
+        for (const key of this.advertisedChannels()) {
+            const track = CHANNELS[key].track;
+            if (this.streams.get(track)?.alive || this.creating.has(track)) continue;
+            try { await this.getVideoStream({ id: key }); }
+            catch (e) { dbg('warm stream failed', this.mac, key, (e as Error)?.message); }
+            if (this.released) return;
+        }
+    }
+
     reapDeadStreams() {
         if (this.released) return;
+        const now = Date.now();
         for (const [track, s] of [...this.streams]) {
             if (this.creating.has(track)) continue;
+            if (s.clients > 0) this.lastStreamUse.set(track, now);
+            else if (!this.keepWarm && now - (this.lastStreamUse.get(track) ?? 0) > UnifiCamera.IDLE_STREAM_MS) {
+                dbg('stopping idle stream', this.mac, track);
+                try { s.stop(); } catch { }
+                this.streams.delete(track);
+                continue;
+            }
             if (!s.alive) {
                 dbg('reaping dead stream', this.mac, track);
                 try { s.stop(); } catch { }
@@ -931,8 +1016,8 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
         });
     }
 
-    /** Surface management connectivity promptly through Scrypted's standard
-     * Online interface. A WSS disconnect alone is not proof that a healthy
+    /** Surface management connectivity promptly through the camera's
+     * online state. A WSS disconnect alone is not proof that a healthy
      * media push died. On reconnect, however, capabilities and camera audio
      * settings are refetched; a changed preferred profile atomically replaces
      * every shared-encoder stream. */
@@ -948,7 +1033,7 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
             this.preferredAudioProfile(true)
                 .catch(e => dbg('audio profile reconnect refresh failed', this.mac, (e as Error)?.message));
         }
-        this.onDeviceEvent(ScryptedInterface.Settings, undefined)
+        this.onDeviceEvent(DeviceEvent.Settings, undefined)
             .catch(e => dbg('connection status event failed', this.mac, (e as Error)?.message));
     }
 
@@ -965,9 +1050,6 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
         // standard classes when the camera is unreachable / declares nothing).
         const supported = this.smartDetectTypes(await this.getFeatures());
         return { classes: supported.length ? supported : [...DEFAULT_OBJECT_TYPES] };
-    }
-    async getDetectionInput(detectionId: string): Promise<MediaObject> {
-        return this.takePicture();
     }
 
     async release() {
@@ -1029,9 +1111,11 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
         }
         const base: Setting[] = [
             { key: 'status', title: 'Status', group: 'Connection', readonly: true, value: statusLine, type: 'string' },
+            { key: 'name', title: 'Name', group: 'Connection', value: this.name, type: 'string' },
             { key: 'host', title: 'Camera IP / Host', group: 'Connection', value: this.storage.getItem('host') || '', type: 'string' },
             { key: 'username', title: 'Username', group: 'Connection', value: this.storage.getItem('username') || '', type: 'string' },
-            { key: 'password', title: 'Password', group: 'Connection', value: this.storage.getItem('password') || '', type: 'password' },
+            // Write-only over the API: never echo the stored camera password.
+            { key: 'password', title: 'Password', group: 'Connection', value: '', placeholder: this.storage.getItem('password') ? '(unchanged)' : '', type: 'password' },
             {
                 key: 'sshEnabled', title: 'Enable SSH', group: 'Connection', type: 'boolean',
                 value: this.sshEnabled === 'true',
@@ -1049,8 +1133,20 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
             {
                 key: 'substream', title: 'Secondary Stream', group: 'Stream', value: this.substream, type: 'string',
                 choices: ['none', 'medium', 'low'],
-                description: 'Advertise an additional lower-resolution stream (its own concurrent camera push). Set to "medium" (1280×720) and select it in the HomeKit plugin for live/recording so HomeKit can COPY the video instead of transcoding the full-resolution stream down to its 1080p cap.',
+                description: 'Offer an additional lower-resolution stream (its own concurrent camera push), e.g. "medium" (1280×720) for detect/live-view roles or HomeKit, which caps at 1080p.',
             },
+            {
+                key: 'prebuffer', title: 'Keep streams warm', group: 'Stream', type: 'boolean',
+                value: this.keepWarm,
+                description: 'Keep the camera pushing every offered stream even with no RTSP clients: clients start instantly from the buffered GOP and full-resolution snapshots stay fresh. Off stops a stream 60 s after its last client.',
+            },
+            ...this.advertisedChannels().map((k, i) => ({
+                key: `rtspUrl.${k}`, title: `RTSP URL (${CHANNELS[k].label})`, group: 'Stream', readonly: true, type: 'string',
+                value: this.provider.rtspUrl(this, i === 0 ? undefined : k),
+                description: i === 0
+                    ? 'Stable URL of the primary channel. Also reachable as /<camera>/main.'
+                    : 'Stable URL of the secondary stream. Also reachable as /<camera>/sub.',
+            } as Setting)),
             {
                 key: 'audioRtsp', title: 'Audio RTSP endpoint', group: 'Stream', type: 'boolean',
                 value: this.audioEndpointEnabled,
@@ -1058,13 +1154,13 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
             },
             ...(this.audioEndpointEnabled ? [{
                 key: 'audioRtspUrl', title: 'Audio RTSP URL', group: 'Stream', readonly: true, type: 'string',
-                value: `rtsp://${this.provider.getPushAddress() || '<scrypted-ip>'}:${AUDIO_RTSP_PORT}/${this.mac}`,
-                description: 'Configure this URL in the consumer (e.g. BirdNET-Go realtime.rtsp.urls). The URL is stable across stream rebuilds and plugin restarts.',
+                value: `rtsp://${this.provider.getPushAddress() || '<host-address>'}:${AUDIO_RTSP_PORT}/${this.mac}`,
+                description: 'Configure this URL in the consumer (e.g. BirdNET-Go realtime.rtsp.urls). The URL is stable across stream rebuilds and service restarts.',
             } as Setting] : []),
             {
                 key: 'codec', title: 'Video Codec', group: 'Stream', value: 'h264', type: 'string',
                 choices: ['h264'], readonly: true,
-                description: 'H.264 only. The stream is passed through without transcoding, and HomeKit only accepts H.264 — an H.265 camera stream would force a CPU-heavy re-encode, so this plugin keeps the camera on H.264.',
+                description: 'H.264 only. The stream is passed through without transcoding, and HomeKit only accepts H.264 — an H.265 camera stream would force a CPU-heavy re-encode, so this service keeps the camera on H.264.',
             },
             {
                 key: 'fullResSnapshots', title: 'Full-resolution snapshots', group: 'Snapshots',
@@ -1131,7 +1227,7 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
         const debug: Setting = {
             key: 'detectDebug', title: 'Debug: log detection decisions', group: 'Detections', type: 'boolean',
             value: this.detectDebug,
-            description: 'Logs every camera smart-detect payload (edgeType, per-track type/confidence/trackerID/stationary/zones/speed) and what was reported to Scrypted, to this camera\'s console. Turning it on also dumps the recent buffered history, so it can be enabled right after a missed detection.',
+            description: 'Logs every camera smart-detect payload (edgeType, per-track type/confidence/trackerID/stationary/zones/speed) and what was reported as a detection, to the service log. Turning it on also dumps the recent buffered history, so it can be enabled right after a missed detection.',
         };
         const supported = this.smartDetectTypes(features);
         if (!supported.length) return [debug];   // model has no smart detection → no class controls
@@ -1150,7 +1246,7 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
         if (this.released) return;
         await this.applySetting(key, value);
         if (this.released) return;
-        await this.onDeviceEvent(ScryptedInterface.Settings, undefined);
+        await this.onDeviceEvent(DeviceEvent.Settings, undefined);
     }
 
     private async applySetting(key: string, value: SettingValue): Promise<void> {
@@ -1185,11 +1281,20 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
                 // than resurrecting the old bitrate/rate contract.
                 this.invalidateAudioProfile(false, true);
                 this.resetStreams();
-                await this.onDeviceEvent(ScryptedInterface.VideoCamera, undefined);
+                await this.onDeviceEvent(DeviceEvent.VideoCamera, undefined);
             }
             return;
         }
         switch (key) {
+            case 'prebuffer': {
+                const on = value === true || value === 'true';
+                this.storage.setItem('prebuffer', String(on));
+                if (on) this.warmStreams().catch(() => { });
+                return;
+            }
+            case 'name':
+                this.storage.setItem('name', String(value ?? '').trim());
+                return;
             case 'substream': {
                 const v = String(value);
                 this.storage.setItem('substream', (v === 'medium' || v === 'low') ? v : 'none');
@@ -1201,9 +1306,10 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
                     try { s.stop(); } catch { }
                     this.streams.delete(track);
                 }
-                // the advertised stream set changed — tell consumers that cache
-                // getVideoStreamOptions (prebuffer) to refresh promptly.
-                await this.onDeviceEvent(ScryptedInterface.VideoCamera, undefined);
+                // the advertised stream set changed — notify listeners and bring
+                // any newly offered stream up if streams are kept warm.
+                await this.onDeviceEvent(DeviceEvent.VideoCamera, undefined);
+                this.warmStreams().catch(() => { });
                 return;
             }
             case 'audioRtsp': {
@@ -1271,6 +1377,15 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
             await this.applyZones();
             return;
         }
+        // Anything else must be one of the remaining stored connection/stream
+        // keys. Read-only/status keys (and internal state like `mac`) are never
+        // writable through the settings API.
+        // An empty password means "unchanged" (the API never returns it).
+        if (key === 'password' && (value == null || value === '')) return;
+        if (!['host', 'username', 'password', 'channel'].includes(key))
+            throw new Error(`unknown or read-only setting: ${key}`);
+        if (key === 'channel' && !CHANNELS[String(value)])
+            throw new Error(`channel must be one of ${Object.keys(CHANNELS).join(', ')}`);
         this.storage.setItem(key, String(value));
         if (key === 'host' || key === 'username' || key === 'password') {
             // stopStream must run while the old MAC is still available.
@@ -1295,6 +1410,8 @@ export class UnifiCamera extends ScryptedDeviceBase implements Camera, VideoCame
             // Same physical camera: invalidate the fresh cache, but retain a
             // known-good still while the new stream profile comes online.
             this.snapshots.clearCache();
+            await this.onDeviceEvent(DeviceEvent.VideoCamera, undefined);
+            this.warmStreams().catch(() => { });
         }
     }
 }

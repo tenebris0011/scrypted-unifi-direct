@@ -58,7 +58,7 @@ function generateRsaPair(): Promise<{ publicKey: string; privateKey: string }> {
 
 async function createEmulatorTls(now = Date.now()): Promise<EmulatorTls> {
     // Node can generate/sign keys but does not expose an X.509 certificate builder.
-    // node-forge is bundled into the plugin and is used only on first install or
+    // node-forge is a dependency of the service and is used only on first install or
     // recovery from invalid storage; steady-state loads use Node's native parser.
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const forge = require('node-forge') as any;

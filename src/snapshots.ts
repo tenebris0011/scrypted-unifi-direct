@@ -1,19 +1,17 @@
-import type { Image, RequestPictureOptions } from '@scrypted/sdk';
 import { spawn } from 'child_process';
 import { dbg } from './debug';
+import { ffmpegResizeJpeg, getFfmpegPath as configuredFfmpegPath } from './ffmpeg';
 import type { LatestKeyframe } from './rtsp-session';
+import type { RequestPictureOptions } from './types';
 
-/** Load the Scrypted runtime only on production paths that actually need it.
- *  Snapshot policy/cache tests inject decode/resize fakes and therefore remain
- *  runnable in a plain Node process without bootstrapping the Scrypted SDK. */
-function scryptedMedia() {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const loaded = require('@scrypted/sdk');
-    const runtime = loaded.default ?? loaded;
-    return {
-        mediaManager: runtime.mediaManager,
-        imageMimeType: (loaded.ScryptedMimeTypes ?? runtime.ScryptedMimeTypes).Image,
-    };
+/** A decoded image handle that can be re-encoded at a requested size. Tests
+ * inject fakes through `SnapshotManagerOptions.loadImage`; production resizes
+ * with ffmpeg directly. */
+export interface Image {
+    width?: number;
+    height?: number;
+    toBuffer(options: { resize?: { width?: number; height?: number }; format?: string }): Promise<Buffer>;
+    close(): Promise<void>;
 }
 
 /** A cached keyframe normally decodes in well under 100 ms. Keep the client
@@ -127,7 +125,7 @@ export function visualMetricsFromGray(gray: Buffer): SnapshotVisualMetrics {
 let ffmpegPathPromise: Promise<string> | undefined;
 function snapshotFfmpegPath(): Promise<string> {
     if (!ffmpegPathPromise) {
-        const pending = Promise.resolve(scryptedMedia().mediaManager.getFFmpegPath());
+        const pending = Promise.resolve(configuredFfmpegPath());
         ffmpegPathPromise = pending;
         pending.catch(() => {
             if (ffmpegPathPromise === pending) ffmpegPathPromise = undefined;
@@ -137,7 +135,7 @@ function snapshotFfmpegPath(): Promise<string> {
 }
 
 /** Decode a tiny grayscale oracle from the exact JPEG that would be cached or
- * served. This is intentionally independent of the Scrypted image worker: a
+ * served. This is intentionally independent of the resize path: a
  * worker producing a valid-but-blank JPEG must not certify its own output. */
 export async function inspectSnapshotVisual(
     jpeg: Buffer,
@@ -327,7 +325,7 @@ export interface SnapshotSource {
     warn(...args: any[]): void;
     /** Identifier for debug lines (the camera's MAC). */
     tag(): string;
-    /** Scrypted device id, for tagging created media objects. */
+    /** Camera id, for diagnostics. */
     sourceId(): string | undefined;
     /** Whether to decode full-res stills from the live stream. */
     fullResEnabled(): boolean;
@@ -792,9 +790,7 @@ export class SnapshotManager {
             if (this.options.loadImage) {
                 image = await this.options.loadImage(frame.jpeg, this.src.sourceId());
             } else {
-                const { mediaManager, imageMimeType } = scryptedMedia();
-                const mo = await mediaManager.createMediaObject(frame.jpeg, 'image/jpeg', { sourceId: this.src.sourceId() });
-                image = await mediaManager.convertMediaObject(mo, imageMimeType) as Image;
+                return ffmpegResizeJpeg(frame.jpeg, w, h, RESIZE_TIMEOUT_MS + 500);
             }
             if (abandoned) {
                 await closeImage();
@@ -843,7 +839,7 @@ export class SnapshotManager {
                     return hit.jpeg;
                 }
 
-                // Use independent ffmpeg so a wedged Scrypted image worker cannot
+                // Use independent ffmpeg so a wedged primary resize cannot
                 // take the fallback down with it. Events resize their freshly
                 // captured frame; periodic requests prefer the smaller warmed
                 // native still.
@@ -1044,7 +1040,7 @@ export class SnapshotManager {
         return jpeg;
     }
 
-    /** Independent exact-size fallback. The ordinary path uses Scrypted's image
+    /** Independent exact-size fallback. The ordinary path uses the primary image
      * worker; this uses a short-lived ffmpeg process so a wedged Sharp/Vips RPC
      * cannot take both the primary and safety paths down together. */
     private normalizeFallbackJpeg(
@@ -1082,7 +1078,7 @@ export class SnapshotManager {
                 const w = options.picture?.width, h = options.picture?.height;
                 if (!w && !h) return jpeg;
                 const getFfmpegPath = this.options.getFfmpegPath
-                    ?? (() => scryptedMedia().mediaManager.getFFmpegPath());
+                    ?? (async () => configuredFfmpegPath());
                 const ffmpegPath = await getFfmpegPath();
                 // The path lookup may itself be a remote RPC. Do not spawn a
                 // process if its caller's deadline elapsed while it was pending.
@@ -1178,7 +1174,7 @@ export class SnapshotManager {
             }, budget);
             const work = async () => {
                 const getFfmpegPath = this.options.getFfmpegPath
-                    ?? (() => scryptedMedia().mediaManager.getFFmpegPath());
+                    ?? (async () => configuredFfmpegPath());
                 const ffmpegPath = await getFfmpegPath();
                 // The path lookup may be a remote media-manager RPC. The outer
                 // full-resolution deadline can expire while it is pending.

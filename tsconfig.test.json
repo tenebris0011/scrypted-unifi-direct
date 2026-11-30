@@ -3,7 +3,11 @@
   "compilerOptions": {
     "outDir": "build-test",
     "sourceMap": false,
-    "noEmit": false
+    "noEmit": false,
+    "rootDir": "."
   },
-  "include": ["src/**/*", "test/**/*"]
+  "include": [
+    "src/**/*",
+    "test/**/*"
+  ]
 }

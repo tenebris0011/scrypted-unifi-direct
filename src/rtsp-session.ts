@@ -46,8 +46,8 @@ export type ServedAudioParams =
     };
 
 /**
- * Handle returned by a serve implementation. Scrypted connects OUT to `url` like
- * any native RTSP camera.
+ * Handle returned by a serve implementation. Local consumers connect to `url`
+ * like any native RTSP camera.
  */
 export interface RtspServeHandle {
     url: string;
@@ -75,6 +75,13 @@ export interface RtspServeHandle {
      * Returns an unsubscribe function.
      */
     subscribeAudio(fn: (pkt: Buffer) => void, onEnd?: () => void): () => void;
+    /**
+     * Hand an already-accepted client socket to this serve, exactly as if it
+     * had connected to `url`. Used by the stable public RTSP gateway, which
+     * reads the first request to pick the camera, unshifts it back onto the
+     * socket, and attaches. `baseUrl` is advertised as the session Content-Base.
+     */
+    attach?(socket: net.Socket, baseUrl?: string): void;
 }
 
 /**
@@ -99,10 +106,10 @@ const MAX_RTP_BACKLOG = 20 * 1024 * 1024;
 const MAX_REQUEST_BUF = 128 * 1024;
 
 /**
- * A single RTSP client session (Scrypted connects out as the client). Speaks
+ * A single RTSP client session (an RTSP client connects to the muxer). Speaks
  * just enough RTSP-over-TCP: OPTIONS / DESCRIBE / SETUP (interleaved) / PLAY /
  * GET_PARAMETER / TEARDOWN, then relays RTP as interleaved frames on the same
- * socket. Compatible with ffmpeg's and Scrypted's RTSP clients. Transport-only —
+ * socket. Compatible with ffmpeg-based RTSP clients. Transport-only —
  * the muxer feeds it RTP via sendRtp().
  */
 export class RtspSession {

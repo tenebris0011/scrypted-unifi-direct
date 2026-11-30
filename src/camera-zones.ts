@@ -1,4 +1,4 @@
-import type { Setting, SettingValue } from '@scrypted/sdk';
+import type { Setting, SettingValue } from './types';
 import {
     LINE_DIRECTIONS,
     OBJECT_TYPES,
@@ -9,9 +9,9 @@ import {
     ZONE_TYPE_LABEL_TO_KEY,
 } from './zones';
 
-/** The subset of Scrypted's device storage used by the zone editor. Keeping the
+/** The subset of the camera's key/value storage used by the zone editor. Keeping the
  * dependency this small makes the storage and settings behavior independently
- * testable without constructing a Scrypted device. */
+ * testable without constructing a camera. */
 export interface CameraZoneStorage {
     getItem(key: string): string | null | undefined;
     setItem(key: string, value: string): void;
@@ -20,7 +20,7 @@ export interface CameraZoneStorage {
 
 const ZONE_ATTRS = ['type', 'enabled', 'objects', 'sens', 'loiter', 'dir', 'points'] as const;
 
-/** Convert the camera's flat 0..1000 coordinates to Scrypted clippath points. */
+/** Convert the camera's flat 0..1000 coordinates to normalised [x, y] points. */
 export function cameraCoordsToPoints(coord: unknown): [number, number][] {
     const out: [number, number][] = [];
     if (Array.isArray(coord)) {
@@ -31,7 +31,7 @@ export function cameraCoordsToPoints(coord: unknown): [number, number][] {
 }
 
 /** Default camera regions cover essentially the whole frame and are baseline
- * configuration, not zones the user should have to edit in Scrypted. */
+ * configuration, not zones the user should have to edit. */
 export function isFullFrameZone(points: [number, number][]): boolean {
     if (points.length < 3) return false;
     const xs = points.map(p => p[0]);
@@ -41,7 +41,7 @@ export function isFullFrameZone(points: [number, number][]): boolean {
 }
 
 /**
- * Owns persisted zone state and its dynamic Scrypted settings projection.
+ * Owns persisted zone state and its dynamic settings projection.
  * Camera I/O deliberately remains in UnifiCamera: this boundary only handles
  * deterministic storage, editor values, and coalescing apply requests.
  */
@@ -146,7 +146,7 @@ export class CameraZoneManager {
         this.storage.setItem(key, stored);
     }
 
-    /** Project persisted zones into the dynamic Scrypted settings editor. */
+    /** Project persisted zones into the dynamic settings editor. */
     settings(): Setting[] {
         const names = this.names;
         const out: Setting[] = [{

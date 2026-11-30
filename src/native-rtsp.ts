@@ -1358,10 +1358,12 @@ export async function startNativeServe(opts: {
 
     const pathToken = '/' + randomBytes(8).toString('hex');
     let url = '';
-    server = net.createServer(socket => {
-        const s = new RtspSession(socket, info, url, () => sessions.delete(s), onSessionPlay);
+    const attachSocket = (socket: net.Socket, baseUrl?: string) => {
+        const s = new RtspSession(socket, info, baseUrl ?? url, () => sessions.delete(s), onSessionPlay);
         sessions.add(s);
-    });
+        if (dead) s.close();
+    };
+    server = net.createServer(socket => attachSocket(socket));
     try {
         await new Promise<void>((resolve, reject) => {
             const onError = (e: Error) => reject(e);
@@ -1395,6 +1397,7 @@ export async function startNativeServe(opts: {
         get alive() { return !dead && (performance.now() - lastVideoRtp) < RTP_STALL_MS; },
         latestKeyframe: () => latestKeyframe,
         audioParams: () => useAudio,
+        attach: (socket, baseUrl) => attachSocket(socket, baseUrl),
         subscribeAudio: (fn, onEnd) => {
             const sub = { fn, onEnd };
             if (dead) { try { onEnd?.(); } catch { } return () => { }; }

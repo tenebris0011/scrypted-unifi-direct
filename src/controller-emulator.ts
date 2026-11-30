@@ -362,7 +362,7 @@ export class ControllerEmulator extends EventEmitter {
             }
             // A throwing handler (including downstream 'event'/'online' listeners)
             // must never propagate into the socket 'data' handler — that would be
-            // an uncaught exception and crash the plugin.
+            // an uncaught exception and crash the service.
             try { this.onMessage(session, m); }
             catch (e) { this.log('message handler error', mac, (e as Error)?.message); }
         }, (type, payload) => {

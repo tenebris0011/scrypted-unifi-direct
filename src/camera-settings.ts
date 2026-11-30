@@ -1,8 +1,8 @@
-import type { Setting } from '@scrypted/sdk';
+import type { Setting } from './types';
 
 /**
  * Declarative mapping of the UniFi camera's local /api/1.1/settings fields to
- * Scrypted Settings, mirroring what the UniFi Protect UI exposes (image, video,
+ * service settings, mirroring what the UniFi Protect UI exposes (image, video,
  * audio, overlay, status light). Each field reads/writes one or more dot-paths
  * into the camera's settings JSON.
  */
@@ -88,7 +88,7 @@ export const PARITY_FIELDS: FieldDef[] = [
     {
         key: 'video.keyframeInterval', title: 'Keyframe interval (s)', group: 'Video', type: 'integer',
         paths: ['av.video.<track>.nMultiplier'], range: [1, 10],
-        description: 'Seconds between keyframes. This plugin applies the value to every camera stream so high and medium clients have the same startup/recovery behavior. 1s starts and recovers fastest; longer intervals reduce IDR frequency and can make the encoder’s keyframe quality pulse occur less often on detailed scenes. GOP replay helps ordinary joins, but a client that rejects a damaged/cut keyframe must still wait for the next one.',
+        description: 'Seconds between keyframes. This service applies the value to every camera stream so high and medium clients have the same startup/recovery behavior. 1s starts and recovers fastest; longer intervals reduce IDR frequency and can make the encoder’s keyframe quality pulse occur less often on detailed scenes. GOP replay helps ordinary joins, but a client that rejects a damaged/cut keyframe must still wait for the next one.',
     },
     // Adaptive-bitrate floors. The camera's autoBitrate silently throttles a
     // low-"motion" scene (e.g. rippling water the detector ignores) down toward
@@ -123,7 +123,7 @@ export const PARITY_FIELDS: FieldDef[] = [
     {
         key: 'audio.codec', title: 'Firmware base encoder', group: 'Audio', type: 'string',
         paths: ['av.audio.type'], readonly: true, cap: hasMic,
-        description: 'Internal capture-encoder field reported by the camera. It is not the direct output-track label: the plugin selects Opus only from advertised capabilities plus verified 32 kHz/96–128 kbit/s settings and RTP packet size.',
+        description: 'Internal capture-encoder field reported by the camera. It is not the direct output-track label: the service selects Opus only from advertised capabilities plus verified 32 kHz/96–128 kbit/s settings and RTP packet size.',
     },
 
     // ---- Speaker — gated on the camera having a (adjustable) speaker ----
@@ -140,7 +140,7 @@ export const PARITY_FIELDS: FieldDef[] = [
     { key: 'soundled.ledFaceEnabled', title: 'Status light', group: 'Status Light', type: 'boolean', paths: ['soundled.ledFaceEnabled'], bool01: true, cap: hasStatusLed },
 
     // ---- General ----
-    { key: 'device.name', title: 'Camera name (on-device)', group: 'General', type: 'string', paths: ['device.name'], description: 'The name stored on the camera itself (separate from the Scrypted device name).' },
+    { key: 'device.name', title: 'Camera name (on-device)', group: 'General', type: 'string', paths: ['device.name'], description: 'The name stored on the camera itself (separate from the Name used by this service).' },
     { key: 'httpd.anonSnapshot', title: 'Anonymous snapshot', group: 'General', type: 'boolean', paths: ['httpd.anonSnapshot'], bool01: true, description: 'Allow unauthenticated GET /snap.jpeg from the camera.' },
 ];
 
@@ -192,7 +192,7 @@ function irLedToUi(settings: any): string {
     return 'auto';
 }
 
-/** Read the current value of a field from the camera settings JSON, coerced for Scrypted. */
+/** Read the current value of a field from the camera settings JSON, coerced for the settings API. */
 export function readField(field: FieldDef, settings: any, track: string): any {
     if (field.key === 'isp.irLedMode') return irLedToUi(settings);
     let raw: any;
@@ -205,7 +205,7 @@ export function readField(field: FieldDef, settings: any, track: string): any {
     return raw;
 }
 
-/** Coerce a Scrypted setting value to the camera's on-wire form for this field. */
+/** Coerce a setting value to the camera's on-wire form for this field. */
 export function coerceValue(field: FieldDef, value: any): any {
     if (field.type === 'boolean') {
         const b = value === true || value === 'true';
@@ -222,7 +222,7 @@ export function coerceValue(field: FieldDef, value: any): any {
     return value;
 }
 
-/** Build the settings partial to write a Scrypted value back to the camera (HTTP). */
+/** Build the settings partial to write a setting value back to the camera (HTTP). */
 export function writeField(field: FieldDef, value: any, track: string): any {
     if (field.key === 'isp.irLedMode') return { isp: irLedToCamera(String(value)) };
     const out = coerceValue(field, value);
@@ -333,7 +333,7 @@ export function toSetting(field: FieldDef, value: any, features: Record<string, 
         const unique = [...new Set(rates)].sort((a, b) => a - b);
         if (unique.length) {
             choices = unique.map(String);
-            // Scrypted choices are string-valued. writeField still uses the
+            // Setting choices are string-valued. writeField still uses the
             // FieldDef's integer type, so the selected value is parsed back to a
             // number before it reaches the camera.
             type = 'string';
