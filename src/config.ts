@@ -48,6 +48,8 @@ export interface ServiceConfig {
     debugLogPath?: string;
     cameras: CameraConfig[];
     mqtt?: MqttConfig;
+    /** Absolute path of the config file that was read; undefined if none was found. */
+    source?: string;
 }
 
 const DEFAULTS = {
@@ -70,12 +72,16 @@ function envNumber(name: string): number | undefined {
  */
 export function loadConfig(file: string | undefined): ServiceConfig {
     let raw: any = {};
+    let source: string | undefined;
     if (file) {
         try {
             raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+            source = path.resolve(file);
         } catch (e: any) {
             if (e?.code !== 'ENOENT') throw new Error(`cannot read config ${file}: ${e?.message || e}`);
         }
+        if (source && (!raw || typeof raw !== 'object' || Array.isArray(raw)))
+            throw new Error(`config ${file} must contain a JSON object`);
     }
     const env = process.env;
     const cfg: ServiceConfig = {
@@ -91,6 +97,7 @@ export function loadConfig(file: string | undefined): ServiceConfig {
         debugLogPath: env.UNIFI_DIRECT_DEBUG_LOG_PATH || raw.debugLogPath || undefined,
         cameras: Array.isArray(raw.cameras) ? raw.cameras : [],
         mqtt: raw.mqtt,
+        source,
     };
     if (env.UNIFI_DIRECT_MQTT_URL)
         cfg.mqtt = {
@@ -105,7 +112,8 @@ export function loadConfig(file: string | undefined): ServiceConfig {
 
 export function validateConfig(cfg: ServiceConfig) {
     if (!cfg.hostAddress)
-        throw new Error('hostAddress is required: the IP of this host as the cameras reach it (or set UNIFI_DIRECT_HOST_ADDRESS)');
+        throw new Error('hostAddress is required: the IP of this host as the cameras reach it (or set UNIFI_DIRECT_HOST_ADDRESS)'
+            + (cfg.source ? '' : '. No config file was found — pass --config <file> or set UNIFI_DIRECT_CONFIG'));
     for (const [i, c] of cfg.cameras.entries()) {
         if (!c || typeof c !== 'object') throw new Error(`cameras[${i}] must be an object`);
         if (!c.host) throw new Error(`cameras[${i}].host is required`);

@@ -45,6 +45,11 @@ async function main() {
     const args = parseArgs(process.argv.slice(2));
     const cfg = loadConfig(args.config);
     setFfmpegPath(cfg.ffmpegPath);
+    if (cfg.source)
+        log.log(`config ${cfg.source}: ${cfg.cameras.length} camera(s); data in ${cfg.dataDir}`);
+    else
+        log.warn(`config file ${args.config} NOT FOUND — running with no configured cameras `
+            + `(cameras added in the web UI are still saved in ${cfg.dataDir})`);
 
     const provider = await UnifiDirectProvider.fromConfig(cfg);
     await provider.start();
