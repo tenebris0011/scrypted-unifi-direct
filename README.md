@@ -53,6 +53,15 @@ Use `make build COMPOSE="podman compose" DOCKER=podman` with Podman.
 cameras connect back to the service. State (TLS identity, camera settings,
 zones) is kept in `config/data/`.
 
+The container runs as the unprivileged `node` user (uid 1000), which must be
+able to read and write `config/`. When upgrading from an image that ran as root,
+or if your own uid is not 1000, hand the folder over once:
+
+```sh
+docker compose build
+docker compose run --rm --user root --entrypoint chown unifi-direct -R node:node /config
+```
+
 ### Node.js
 
 Requires Node.js 20+ and `ffmpeg` on the `PATH` (used only for snapshots).
@@ -68,7 +77,7 @@ A systemd unit is provided in `contrib/unifi-direct.service`.
 
 ### Then
 
-1. Open the web UI at `http://<host>:7880/` (enter `httpToken` if you set one).
+1. Open the web UI at `http://<host>:7880/` (enter your `httpToken`).
 2. Cameras listed in `config.json` appear automatically; others can be added
    with **Add camera** (IP, local username and password). The service repoints
    each camera's controller address at this host, runs adoption, and the camera
@@ -126,7 +135,7 @@ as the still image URL; motion and object sensors arrive through MQTT discovery.
 | `rtspPort` | `7447` | Stable RTSP port. |
 | `httpPort` | `7880` | HTTP API and web UI (`0` disables). |
 | `httpBind` | all interfaces | Bind address for the HTTP API. |
-| `httpToken` | none | Require this token for the API (`Authorization: Bearer`, basic-auth password, or `?token=`). Strongly recommended. |
+| `httpToken` | — | Token for the API (`Authorization: Bearer`, basic-auth password, or `?token=`). **Required** unless `httpBind` is a loopback address or `httpPort` is `0`; the example value is rejected. Generate one with `openssl rand -hex 32`. |
 | `ffmpegPath` | `ffmpeg` | ffmpeg used for snapshot decode/resize. |
 | `debugLog` / `debugLogPath` | `false` / `/tmp/unifi-direct.log` | Mirror diagnostic events to a file (rotated at 5 MB). |
 | `cameras[]` | `[]` | `{ host, username, password, name?, settings? }`. Credentials are kept in sync with the file; `settings` (any key from the settings API) is applied once, when the camera is first seen. |
@@ -147,16 +156,16 @@ Environment overrides: `UNIFI_DIRECT_CONFIG`, `UNIFI_DIRECT_HOST_ADDRESS`,
 | `POST /api/cameras` | add `{host, username, password, name?}` (probes the camera) |
 | `GET /api/cameras/:camera` · `DELETE …` | one camera · remove it and its stored state |
 | `GET /api/cameras/:camera/settings` | all settings, as `{key, title, group, type, value, choices, …}` |
-| `PUT /api/cameras/:camera/settings` | apply `{ "<key>": value, … }` |
+| `PUT /api/cameras/:camera/settings` | apply `{ "<key>": value, … }`; changing `host` must include `password` |
 | `GET /api/cameras/:camera/snapshot.jpg` | JPEG; optional `?width=&height=` |
 | `GET /api/events` | server-sent events: `online`, `motion`, `detection`, `streams` |
 | `GET /healthz` | liveness (no auth) |
 
 ```sh
-curl -H 'Authorization: Bearer change-me' http://host:7880/api/cameras
-curl -X PUT -H 'Authorization: Bearer change-me' -d '{"substream":"medium"}' \
+curl -H "Authorization: Bearer $TOKEN" http://host:7880/api/cameras
+curl -X PUT -H "Authorization: Bearer $TOKEN" -d '{"substream":"medium"}' \
      http://host:7880/api/cameras/front-door/settings
-curl -o snap.jpg 'http://host:7880/api/cameras/front-door/snapshot.jpg?width=1280&token=change-me'
+curl -o snap.jpg "http://host:7880/api/cameras/front-door/snapshot.jpg?width=1280&token=$TOKEN"
 ```
 
 Zones are settings too: add a name to `zoneNames`, then set
@@ -237,8 +246,9 @@ firewall rules. Its camera-facing services are not authenticated:
   push with a camera by its source IP, not by a credential or client certificate.
 - The RTSP gateway (TCP `7447`) and the optional audio-only RTSP service (TCP
   `17553`) do not use RTSP authentication.
-- The HTTP API (TCP `7880`) can change camera settings and is open unless
-  `httpToken` is set. Set one, and bind it with `httpBind` where possible.
+- The HTTP API (TCP `7880`) can change camera settings. The service refuses to
+  start without an `httpToken` unless the API is bound to loopback or disabled.
+  Bind it with `httpBind` where possible.
 - Outbound HTTPS requests to a camera accept its self-signed certificate
   (`rejectUnauthorized: false`). Camera credentials authenticate the API request,
   but certificate verification does not authenticate the camera endpoint.

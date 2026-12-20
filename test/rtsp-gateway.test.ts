@@ -105,14 +105,15 @@ test('gateway routes by path, rewrites Content-Base, and streams RTP', async t =
     assert.equal(serve.clientCount, 1);
 });
 
-test('gateway answers 404 for unknown cameras and 503 when the stream fails', async t => {
+test('gateway answers 404, 503 and 400 for unknown, failing and malformed targets', async t => {
     const gateway = new RtspGateway(0, async camera => {
         if (camera === 'broken') throw new Error('camera offline');
         return undefined;
     }, '127.0.0.1');
     await gateway.start();
     t.after(() => gateway.stop());
-    for (const [path, status] of [['nope', '404'], ['broken', '503'], ['', '404']] as const) {
+    for (const [path, status] of [['nope', '404'], ['broken', '503'], ['', '404'],
+        ['%ZZ', '400'], ['nope', '404']] as const) {
         const sock = net.connect(gateway.boundPort!, '127.0.0.1');
         await once(sock, 'connect');
         const r = rtspReader(sock);
