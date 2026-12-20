@@ -1112,7 +1112,7 @@ export class UnifiCamera extends EventEmitter {
         const base: Setting[] = [
             { key: 'status', title: 'Status', group: 'Connection', readonly: true, value: statusLine, type: 'string' },
             { key: 'name', title: 'Name', group: 'Connection', value: this.name, type: 'string' },
-            { key: 'host', title: 'Camera IP / Host', group: 'Connection', value: this.storage.getItem('host') || '', type: 'string' },
+            { key: 'host', title: 'Camera IP / Host', group: 'Connection', value: this.storage.getItem('host') || '', type: 'string', description: 'Changing this also requires entering the camera password.' },
             { key: 'username', title: 'Username', group: 'Connection', value: this.storage.getItem('username') || '', type: 'string' },
             // Write-only over the API: never echo the stored camera password.
             { key: 'password', title: 'Password', group: 'Connection', value: '', placeholder: this.storage.getItem('password') ? '(unchanged)' : '', type: 'password' },

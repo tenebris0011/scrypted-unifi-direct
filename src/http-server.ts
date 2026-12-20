@@ -53,6 +53,8 @@ export async function describeCamera(provider: UnifiDirectProvider, cam: UnifiCa
  *   GET    /api/cameras/:id/snapshot.jpg       JPEG (?width=&height=)
  *   GET    /api/events                         server-sent events
  *
+ * Changing a camera's `host` must include its `password` in the same request.
+ *
  * When a token is configured every request must carry it as
  * `Authorization: Bearer <token>`, HTTP basic auth (any user), or `?token=`.
  */
@@ -206,8 +208,19 @@ export class HttpApiServer {
                 if (method === 'GET') return this.sendJson(res, 200, await cam.getSettings());
                 if (method === 'PUT' || method === 'PATCH' || method === 'POST') {
                     const body = await readJson(req);
+                    // The service logs in to whatever host is configured, so
+                    // never carry the stored password over to a new one.
+                    if ('host' in body && String(body.host) !== cam.storage.getItem('host')
+                        && !(typeof body.password === 'string' && body.password))
+                        return this.sendJson(res, 400, {
+                            errors: { host: 'changing the host also requires the camera password' },
+                        });
                     const errors: Record<string, string> = {};
-                    for (const [key, value] of Object.entries(body)) {
+                    // Apply the host last: the new password must already be
+                    // stored before anything can connect to the new address.
+                    const entries = Object.entries(body)
+                        .sort(([a], [b]) => Number(a === 'host') - Number(b === 'host'));
+                    for (const [key, value] of entries) {
                         try { await cam.putSetting(key, value as SettingValue); }
                         catch (e) { errors[key] = (e as Error)?.message || String(e); }
                     }

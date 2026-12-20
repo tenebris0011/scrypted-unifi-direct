@@ -18,7 +18,10 @@ COPY package.json config.example.json ./
 ENV NODE_ENV=production \
     UNIFI_DIRECT_CONFIG=/config/config.json \
     UNIFI_DIRECT_DATA_DIR=/config/data
+# Run unprivileged: every port is above 1024, and only /config is written to.
+RUN mkdir -p /config && chown node:node /config
 VOLUME /config
+USER node
 # 7442 camera management (TLS) · 7447 RTSP · 7880 HTTP API/UI
 # 17550-17552 camera stream push · 17553 audio-only RTSP
 EXPOSE 7442 7447 7880 17550-17553

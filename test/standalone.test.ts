@@ -5,7 +5,7 @@ import os from 'os';
 import path from 'path';
 import http from 'http';
 import { JsonFileStorage } from '../src/storage';
-import { loadConfig } from '../src/config';
+import { loadConfig, validateConfig } from '../src/config';
 import { slugify, UnifiDirectProvider } from '../src/provider';
 import { HttpApiServer } from '../src/http-server';
 
@@ -33,7 +33,7 @@ test('config loads file, applies env overrides, and validates cameras', () => {
     const dir = tmpDir();
     const file = path.join(dir, 'config.json');
     fs.writeFileSync(file, JSON.stringify({
-        hostAddress: '10.0.0.2',
+        hostAddress: '10.0.0.2', httpToken: 'secret',
         cameras: [{ host: '10.0.0.10', username: 'u', password: 'p' }],
     }));
     const saved = { ...process.env };
@@ -54,6 +54,17 @@ test('config loads file, applies env overrides, and validates cameras', () => {
     } finally {
         process.env = saved;
     }
+});
+
+test('config requires a real HTTP token unless the API is off or loopback-only', () => {
+    const base = { hostAddress: '10.0.0.2', dataDir: '/tmp', rtspPort: 7447, httpPort: 7880, cameras: [] };
+    assert.throws(() => validateConfig(base), /needs a token/);
+    for (const httpBind of ['0.0.0.0', '10.0.0.2', '127.example.com'])
+        assert.throws(() => validateConfig({ ...base, httpBind }), /needs a token/);
+    assert.throws(() => validateConfig({ ...base, httpToken: 'change-me' }), /example value/);
+    validateConfig({ ...base, httpToken: 'secret' });
+    validateConfig({ ...base, httpPort: 0 });
+    for (const httpBind of ['127.0.0.1', '::1', 'localhost']) validateConfig({ ...base, httpBind });
 });
 
 test('slugify produces URL-safe camera names', () => {
@@ -116,6 +127,26 @@ test('provider persists cameras and the HTTP API exposes them with auth', async 
     assert.match(bad.body.errors.status, /read-only/);
     assert.equal((await request(port, 'GET', '/api/cameras/nope', undefined, 'secret')).status, 404);
     assert.equal((await request(port, 'POST', '/api/cameras', { host: '' }, 'secret')).status, 400);
+
+    // A new host never inherits the stored password, and nothing else in a
+    // rejected request is applied.
+    const settingsPath = `/api/cameras/${cam.id}/settings`;
+    for (const extra of [{}, { password: '' }]) {
+        const moved = await request(port, 'PUT', settingsPath, { host: '10.0.0.66', name: 'Moved', ...extra }, 'secret');
+        assert.equal(moved.status, 400);
+        assert.match(moved.body.errors.host, /requires the camera password/);
+    }
+    assert.equal(cam.storage.getItem('host'), '10.0.0.10');
+    assert.equal(cam.name, 'Front Door');
+    // With a password it is accepted, and the password is stored before the host.
+    const applied: string[] = [];
+    const putSetting = cam.putSetting;
+    cam.putSetting = async key => { applied.push(key); };
+    (cam as any).getClient = () => ({ getStatus: async () => { throw new Error('offline'); }, inLoginBackoff: false });
+    const ok = await request(port, 'PUT', settingsPath, { host: '10.0.0.66', password: 'new' }, 'secret');
+    cam.putSetting = putSetting;
+    assert.equal(ok.status, 200);
+    assert.deepEqual(applied, ['password', 'host']);
 
     // State survives a restart of the provider.
     await provider.shutdown();

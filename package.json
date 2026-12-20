@@ -33,7 +33,7 @@
   "main": "dist/main.js",
   "dependencies": {
     "mqtt": "^5.16.1",
-    "node-forge": "1.4.0"
+    "node-forge": "1.4.5"
   },
   "devDependencies": {
     "@types/node": "^22.20.1",

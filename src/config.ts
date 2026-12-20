@@ -39,7 +39,8 @@ export interface ServiceConfig {
     httpPort: number;
     /** Optional bind address for the HTTP API (default all interfaces). */
     httpBind?: string;
-    /** Optional bearer token / basic-auth password protecting the HTTP API. */
+    /** Bearer token / basic-auth password protecting the HTTP API. Required
+     * unless the API is disabled or bound to loopback. */
     httpToken?: string;
     /** ffmpeg executable for snapshot decode/resize. */
     ffmpegPath?: string;
@@ -57,6 +58,13 @@ const DEFAULTS = {
     httpPort: 7880,
     debugLog: false,
 };
+
+/** Token shipped in config.example.json; public, so never accepted. */
+const EXAMPLE_HTTP_TOKEN = 'change-me';
+
+function isLoopback(bind: string | undefined): boolean {
+    return !!bind && (bind === 'localhost' || bind === '::1' || /^127(\.\d{1,3}){3}$/.test(bind));
+}
 
 function envNumber(name: string): number | undefined {
     const v = process.env[name];
@@ -118,6 +126,14 @@ export function validateConfig(cfg: ServiceConfig) {
         if (!c || typeof c !== 'object') throw new Error(`cameras[${i}] must be an object`);
         if (!c.host) throw new Error(`cameras[${i}].host is required`);
         if (!c.username || !c.password) throw new Error(`cameras[${i}] (${c.host}) needs username and password`);
+    }
+    if (cfg.httpPort) {
+        const how = 'set httpToken (or UNIFI_DIRECT_HTTP_TOKEN) to a long random value, e.g. from `openssl rand -hex 32`';
+        if (cfg.httpToken === EXAMPLE_HTTP_TOKEN)
+            throw new Error(`httpToken is still the example value: ${how}`);
+        if (!cfg.httpToken && !isLoopback(cfg.httpBind))
+            throw new Error(`the HTTP API needs a token when it is reachable from the network: ${how}, `
+                + 'or set httpBind to 127.0.0.1, or httpPort to 0 to disable the API');
     }
     if (cfg.mqtt && !cfg.mqtt.url) throw new Error('mqtt.url is required when mqtt is configured');
 }

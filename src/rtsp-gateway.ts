@@ -108,7 +108,12 @@ export class RtspGateway {
             const head = buf.subarray(0, end).toString('utf8');
             const cseq = head.match(/^cseq\s*:\s*(\S+)/im)?.[1];
             const target = head.split('\r\n')[0].split(' ')[1] || '';
-            const { camera, channel, host } = parseTarget(target, sock.localAddress);
+            let parsed: ReturnType<typeof parseTarget>;
+            // Malformed percent-encoding throws. This runs in a socket event
+            // handler, so an escaping error would take the whole service down.
+            try { parsed = parseTarget(target, sock.localAddress); }
+            catch { return fail('400 Bad Request', cseq); }
+            const { camera, channel, host } = parsed;
             if (!camera) return fail('404 Not Found', cseq);
             this.resolve(camera, channel, host).then(route => {
                 if (sock.destroyed) return;
@@ -128,7 +133,8 @@ export class RtspGateway {
     }
 }
 
-/** Split `rtsp://host:port/<camera>/<channel>[/trackID=N]` into its parts. */
+/** Split `rtsp://host:port/<camera>/<channel>[/trackID=N]` into its parts.
+ * Throws URIError when the path has malformed percent-encoding. */
 export function parseTarget(target: string, localAddress?: string): { camera?: string; channel?: string; host: string } {
     let pathname = target;
     let host = localAddress?.replace(/^::ffff:/, '') || '127.0.0.1';
